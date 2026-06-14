@@ -156,6 +156,6 @@ async def moderate_image(
         "reason": "Approved"
     }
 
-@app.get("/")
+@app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
     return {"status": "Hyper-Optimized API is online."}
