@@ -5,6 +5,7 @@ import numpy as np
 import logging
 import asyncio
 import gc  
+import aiohttp  # Added for async image downloading
 
 # --- HARDWARE LEVEL OPTIMIZATION ---
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -13,9 +14,10 @@ os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
 
-from fastapi import FastAPI, Depends, HTTPException, Security, UploadFile, File, Request
+from fastapi import FastAPI, Depends, HTTPException, Security, Request
 from fastapi.security.api_key import APIKeyHeader
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, HttpUrl
 
 # --- CONFIGURATION & LOGGING ---
 logging.basicConfig(level=logging.INFO)
@@ -40,23 +42,25 @@ NSFW_THRESHOLD = 0.50
 
 # --- GLOBAL MEMORY ---
 ip_records = {}
-mp_face_detector = None # Replaced Haar
+mp_face_detector = None 
 nude_detector = None
 
-app = FastAPI(title="Hyper-Optimized Moderation API", version="3.1")
+app = FastAPI(title="Hyper-Optimized Moderation API", version="3.2")
+
+# Pydantic schema to validate incoming JSON payloads
+class ModerationRequest(BaseModel):
+    url: str
 
 @app.on_event("startup")
 async def startup_event():
     global mp_face_detector, nude_detector
     logger.info("Initializing ML Models...")
     
-    # Initialize MediaPipe Face Detection
     import mediapipe as mp
     mp_face_detection = mp.solutions.face_detection
-    # model_selection=0 is optimized for close-range faces (within 2 meters)
     mp_face_detector = mp_face_detection.FaceDetection(
         model_selection=0, 
-        min_detection_confidence=0.75 # STRICT: Rejects cartoons/memes/random shapes
+        min_detection_confidence=0.75 
     )
     
     from nudenet import NudeDetector
@@ -85,15 +89,12 @@ def verify_api_key(api_key: str = Security(api_key_header)):
     return api_key
 
 def run_face_detection(image):
-    # MediaPipe requires RGB format, OpenCV loads in BGR
     rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
     results = mp_face_detector.process(rgb_image)
-    del rgb_image # Flush RAM
+    del rgb_image 
     
     if not results.detections:
         return 0
-        
-    # Count only faces that passed the 75% strict confidence threshold
     return len(results.detections)
 
 def run_nsfw_detection(image):
@@ -107,16 +108,28 @@ def run_nsfw_detection(image):
 @app.post("/moderate")
 async def moderate_image(
     request: Request,
-    file: UploadFile = File(...),
+    payload: ModerationRequest,  # Expect JSON payload matching schema
     api_key: str = Depends(verify_api_key)
 ):
     client_ip = check_rate_limit(request)
     
-    content_length = request.headers.get('content-length')
-    if content_length and int(content_length) > MAX_FILE_SIZE:
-        return JSONResponse(status_code=400, content={"approved": False, "reason": "Payload too large. Max 10MB."})
-    
-    contents = await file.read()
+    # Safely download image from provided Telegram file URL
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(str(payload.url), timeout=12) as response:
+                if response.status != 200:
+                    return JSONResponse(status_code=400, content={"approved": False, "reason": "Failed to download image from source URL"})
+                
+                # Check headers early to prevent large downloads
+                content_length = response.headers.get('content-length')
+                if content_length and int(content_length) > MAX_FILE_SIZE:
+                    return JSONResponse(status_code=400, content={"approved": False, "reason": "Payload too large. Max 10MB."})
+                
+                contents = await response.read()
+    except Exception as e:
+        logger.error(f"Download Error: {e}")
+        return JSONResponse(status_code=400, content={"approved": False, "reason": "Error fetching file from provided URL"})
+
     if len(contents) > MAX_FILE_SIZE:
         del contents
         return JSONResponse(status_code=400, content={"approved": False, "reason": "File exceeds 10MB limit"})
@@ -129,22 +142,21 @@ async def moderate_image(
 
     if image is None:
         gc.collect()
-        return JSONResponse(status_code=400, content={"approved": False, "reason": "Invalid image file"})
+        return JSONResponse(status_code=400, content={"approved": False, "reason": "Invalid image file data"})
 
     h, w = image.shape[:2]
     if max(h, w) > MAX_IMAGE_DIMENSION:
         scale = MAX_IMAGE_DIMENSION / max(h, w)
         image = cv2.resize(image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
-    # Use MediaPipe for vastly superior face detection
+    # Process models concurrently in threads to maintain event loop health
     face_count = await asyncio.to_thread(run_face_detection, image)
     
-    # Stricter rules: Only allow EXACTLY 1 or 2 faces. (Adjust as needed)
     if face_count == 0:
         del image
         gc.collect()
         return {"approved": False, "face_count": face_count, "nsfw_score": None, "reason": "No valid human face detected"}
-    elif face_count > 2: # Changed from 3 to 2 to be stricter on group shots
+    elif face_count > 2: 
         del image
         gc.collect()
         return {"approved": False, "face_count": face_count, "nsfw_score": None, "reason": f"Too many people ({face_count} faces detected)"}
@@ -167,4 +179,5 @@ async def moderate_image(
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "Hyper-Optimized API v3.1 is online."}
+    return {"status": "Hyper-Optimized API v3.2 is online."}
+
