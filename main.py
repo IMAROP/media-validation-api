@@ -5,7 +5,11 @@ import numpy as np
 import logging
 import asyncio
 import gc  
-import aiohttp  # Added for async image downloading
+import aiohttp  
+from fastapi import FastAPI, Depends, HTTPException, Security, Request
+from fastapi.security.api_key import APIKeyHeader
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel
 
 # --- HARDWARE LEVEL OPTIMIZATION ---
 os.environ["OMP_NUM_THREADS"] = "1"
@@ -13,11 +17,6 @@ os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
 os.environ["VECLIB_MAXIMUM_THREADS"] = "1"
 os.environ["NUMEXPR_NUM_THREADS"] = "1"
-
-from fastapi import FastAPI, Depends, HTTPException, Security, Request
-from fastapi.security.api_key import APIKeyHeader
-from fastapi.responses import JSONResponse
-from pydantic import BaseModel, HttpUrl
 
 # --- CONFIGURATION & LOGGING ---
 logging.basicConfig(level=logging.INFO)
@@ -40,12 +39,12 @@ NSFW_CLASSES = {
 }
 NSFW_THRESHOLD = 0.50
 
-# --- GLOBAL MEMORY ---
+# --- GLOBAL MEMORY STORAGE ---
 ip_records = {}
 mp_face_detector = None 
 nude_detector = None
 
-app = FastAPI(title="Hyper-Optimized Moderation API", version="3.2")
+app = FastAPI(title="Hyper-Optimized Moderation API", version="3.3")
 
 # Pydantic schema to validate incoming JSON payloads
 class ModerationRequest(BaseModel):
@@ -108,26 +107,27 @@ def run_nsfw_detection(image):
 @app.post("/moderate")
 async def moderate_image(
     request: Request,
-    payload: ModerationRequest,  # Expect JSON payload matching schema
+    payload: ModerationRequest,  
     api_key: str = Depends(verify_api_key)
 ):
     client_ip = check_rate_limit(request)
     
-    # Safely download image from provided Telegram file URL
+    # Secure, spoofed downloding pipeline
     try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(str(payload.url), timeout=12) as response:
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        async with aiohttp.ClientSession(headers=headers) as session:
+            async with session.get(str(payload.url), timeout=15) as response:
                 if response.status != 200:
+                    logger.error(f"Telegram CDN returned status code: {response.status}")
                     return JSONResponse(status_code=400, content={"approved": False, "reason": "Failed to download image from source URL"})
                 
-                # Check headers early to prevent large downloads
                 content_length = response.headers.get('content-length')
                 if content_length and int(content_length) > MAX_FILE_SIZE:
                     return JSONResponse(status_code=400, content={"approved": False, "reason": "Payload too large. Max 10MB."})
                 
                 contents = await response.read()
-    except Exception as e:
-        logger.error(f"Download Error: {e}")
+    except Exception:
+        logger.exception("Download Error caught during image retrieval:")
         return JSONResponse(status_code=400, content={"approved": False, "reason": "Error fetching file from provided URL"})
 
     if len(contents) > MAX_FILE_SIZE:
@@ -149,7 +149,6 @@ async def moderate_image(
         scale = MAX_IMAGE_DIMENSION / max(h, w)
         image = cv2.resize(image, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 
-    # Process models concurrently in threads to maintain event loop health
     face_count = await asyncio.to_thread(run_face_detection, image)
     
     if face_count == 0:
@@ -179,5 +178,4 @@ async def moderate_image(
 
 @app.api_route("/", methods=["GET", "HEAD"])
 def health_check():
-    return {"status": "Hyper-Optimized API v3.2 is online."}
-
+    return {"status": "Hyper-Optimized API v3.3 is online."}
