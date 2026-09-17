@@ -11,7 +11,7 @@ from fastapi.security.api_key import APIKeyHeader
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-# --- HARDWARE LEVEL OPTIMIZATION ---
+# -- HARDWARE LEVEL OPTIMIZATION --
 os.environ["OMP_NUM_THREADS"] = "1"
 os.environ["OPENBLAS_NUM_THREADS"] = "1"
 os.environ["MKL_NUM_THREADS"] = "1"
